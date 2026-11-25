@@ -1,0 +1,17 @@
+{
+  "name": "self-evolving-todo",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "npm --prefix ui run dev",
+    "build": "npm --prefix ui run build",
+    "tauri": "tauri",
+    "prepare:worker:dev": "cargo build -p plugin-sandbox --bin plugin-sandbox-worker && node scripts/prepare-worker.cjs debug",
+    "prepare:worker:release": "cargo build --release -p plugin-sandbox --bin plugin-sandbox-worker && node scripts/prepare-worker.cjs release",
+    "app:dev": "npm run prepare:worker:dev && tauri dev --config src-tauri/tauri.dev.conf.json",
+    "app:build": "npm run prepare:worker:release && tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.12.6"
+  }
+}

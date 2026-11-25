@@ -1,0 +1,28 @@
+[package]
+name = "evolving-todo"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "=2.12.7", features = [] }
+tauri-plugin-dialog = "2.8"
+tauri-plugin-notification = "2.8"
+todo-core = { path = "../crates/todo-core" }
+calendar-import = { path = "../crates/calendar-import" }
+evolution-store = { path = "../crates/evolution-store" }
+model-agent = { path = "../crates/model-agent" }
+plugin-sandbox = { path = "../crates/plugin-sandbox" }
+reminder-service = { path = "../crates/reminder-service" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+iana-time-zone = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

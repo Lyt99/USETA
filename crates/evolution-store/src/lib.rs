@@ -3,7 +3,7 @@
 
 use std::{collections::HashSet, path::Path, time::Duration};
 use chrono::{SecondsFormat, Utc};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -135,11 +135,15 @@ impl Store {
         tx.execute_batch("CREATE TABLE IF NOT EXISTS evolution_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, config TEXT NOT NULL, created_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS evolution_state (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), active_version INTEGER NOT NULL REFERENCES evolution_versions(id));
             CREATE TABLE IF NOT EXISTS evolution_drafts (id TEXT PRIMARY KEY, request TEXT NOT NULL, expected_active_version INTEGER NOT NULL, changes TEXT NOT NULL, config TEXT NOT NULL, error TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS evolution_processed (event_id TEXT NOT NULL, workflow_id TEXT NOT NULL, outcome TEXT NOT NULL, PRIMARY KEY(event_id, workflow_id));")?;
+            CREATE TABLE IF NOT EXISTS evolution_processed (event_id TEXT NOT NULL, workflow_id TEXT NOT NULL, outcome TEXT NOT NULL, PRIMARY KEY(event_id, workflow_id));
+            CREATE TABLE IF NOT EXISTS evolution_workflow_cursors (workflow_id TEXT PRIMARY KEY, last_sequence INTEGER NOT NULL);")?;
         let initialized: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM evolution_state WHERE singleton = 1)", [], |r| r.get(0))?;
         if !initialized {
             tx.execute("INSERT INTO evolution_versions(config, created_at) VALUES (?1, ?2)", params![serde_json::to_string(&Config::default())?, now()])?;
             tx.execute("INSERT INTO evolution_state(singleton, active_version) VALUES (1, ?1)", [tx.last_insert_rowid()])?;
+        }
+        for workflow in &active_version(&tx)?.config.workflows {
+            tx.execute("INSERT OR IGNORE INTO evolution_workflow_cursors(workflow_id,last_sequence) VALUES (?1,0)", [&workflow.id])?;
         }
         tx.commit()?;
         Ok(Self { conn })
@@ -188,6 +192,13 @@ impl Store {
             tx.commit()?;
             return Err(Error::InvalidDraft(error));
         }
+        if let Err(error) = validate_field_data(&tx, &draft.config) {
+            tx.execute("UPDATE evolution_drafts SET error = ?1 WHERE id = ?2", params![error.to_string(), draft_id])?;
+            tx.commit()?;
+            return Err(error);
+        }
+        process_workflows(&tx, &active.config.workflows)?;
+        sync_workflow_cursors(&tx, &active.config.workflows, &draft.config.workflows)?;
         let version = insert_version(&tx, &draft.config)?;
         tx.execute("UPDATE evolution_state SET active_version = ?1 WHERE singleton = 1", [version.id])?;
         tx.execute("UPDATE evolution_drafts SET status = 'activated' WHERE id = ?1", [draft_id])?;
@@ -198,44 +209,105 @@ impl Store {
     /// The new ID also prevents stale drafts becoming valid again after ABA.
     pub fn rollback(&mut self, version_id: i64, expected_active_version: i64) -> Result<Version> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        check_version(expected_active_version, active_version(&tx)?.id)?;
+        let current = active_version(&tx)?;
+        check_version(expected_active_version, current.id)?;
         let previous = read_version(&tx, version_id)?;
+        validate_field_data(&tx, &previous.config)?;
+        process_workflows(&tx, &current.config.workflows)?;
+        sync_workflow_cursors(&tx, &current.config.workflows, &previous.config.workflows)?;
         let version = insert_version(&tx, &previous.config)?;
         tx.execute("UPDATE evolution_state SET active_version = ?1 WHERE singleton = 1", [version.id])?;
         tx.commit()?;
         Ok(version)
     }
-    /// Process the durable event log with the currently active workflows.
-    /// Each event/workflow pair is recorded even when it does not match or its
-    /// task was deleted; it cannot later create a task on retry.
+    /// Process new completion events exactly once per active workflow.
     pub fn process_events(&mut self) -> Result<ProcessReport> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let workflows = active_version(&tx)?.config.workflows;
-        let events = {
-            let mut stmt = tx.prepare("SELECT e.id, t.title, t.project FROM task_events e LEFT JOIN tasks t ON t.id = e.task_id WHERE e.kind = 'task.completed' ORDER BY e.sequence")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let mut report = ProcessReport::default();
-        for (event_id, title, project) in events {
-            for workflow in &workflows {
-                let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM evolution_processed WHERE event_id = ?1 AND workflow_id = ?2)", params![event_id, workflow.id], |r| r.get(0))?;
-                if exists { report.already_processed += 1; continue; }
-                let matches = title.as_ref().is_some_and(|t| workflow.title_contains.as_ref().map_or(true, |needle| t.contains(needle))) && project.as_ref().is_some_and(|p| workflow.project.as_ref().map_or(true, |filter| p == filter));
-                let outcome = if matches {
-                    let new_title = workflow.create_title.replace("{{title}}", title.as_ref().unwrap());
-                    if new_title.trim().is_empty() { return Err(Error::InvalidDraft(format!("workflow {} produced an empty title", workflow.id))); }
-                    let timestamp = now();
-                    tx.execute("INSERT INTO tasks(id, title, description, project, due_at, completed, created_at, updated_at, custom_fields) VALUES (?1, ?2, '', ?3, NULL, 0, ?4, ?4, '{}')", params![Uuid::new_v4().to_string(), new_title, project.as_ref().unwrap(), timestamp])?;
-                    report.created += 1;
-                    "created"
-                } else { report.skipped += 1; "skipped" };
-                tx.execute("INSERT INTO evolution_processed(event_id, workflow_id, outcome) VALUES (?1, ?2, ?3)", params![event_id, workflow.id, outcome])?;
-            }
-        }
+        let report = process_workflows(&tx, &active_version(&tx)?.config.workflows)?;
         tx.commit()?;
         Ok(report)
     }
+}
+
+fn sync_workflow_cursors(tx: &Transaction<'_>, old: &[Workflow], new: &[Workflow]) -> Result<()> {
+    for workflow in old {
+        if !new.iter().any(|item| item.id == workflow.id) {
+            tx.execute("DELETE FROM evolution_workflow_cursors WHERE workflow_id=?1", [&workflow.id])?;
+        }
+    }
+    let latest: i64 = tx.query_row("SELECT COALESCE(MAX(sequence),0) FROM task_events", [], |row| row.get(0))?;
+    for workflow in new {
+        if !old.iter().any(|item| item.id == workflow.id) {
+            tx.execute(
+                "INSERT INTO evolution_workflow_cursors(workflow_id,last_sequence) VALUES(?1,?2)
+                 ON CONFLICT(workflow_id) DO UPDATE SET last_sequence=excluded.last_sequence",
+                params![workflow.id, latest],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn process_workflows(tx: &Transaction<'_>, workflows: &[Workflow]) -> Result<ProcessReport> {
+    let mut report = ProcessReport::default();
+    for workflow in workflows {
+        let mut cursor: i64 = tx.query_row(
+            "SELECT last_sequence FROM evolution_workflow_cursors WHERE workflow_id=?1",
+            [&workflow.id], |row| row.get(0),
+        ).optional()?.unwrap_or(0);
+        let mut statement = tx.prepare(
+            "SELECT e.sequence,e.id,t.title,t.project FROM task_events e
+             LEFT JOIN tasks t ON t.id=e.task_id
+             WHERE e.kind='task.completed' AND e.sequence>?1 ORDER BY e.sequence",
+        )?;
+        let mut rows = statement.query([cursor])?;
+        while let Some(row) = rows.next()? {
+            let sequence: i64 = row.get(0)?;
+            let event_id: String = row.get(1)?;
+            let title: Option<String> = row.get(2)?;
+            let project: Option<String> = row.get(3)?;
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO evolution_processed(event_id,workflow_id,outcome) VALUES(?1,?2,'pending')",
+                params![event_id, workflow.id],
+            )?;
+            cursor = sequence;
+            if inserted == 0 {
+                report.already_processed += 1;
+                continue;
+            }
+            let matches = title.as_ref().is_some_and(|t| workflow.title_contains.as_ref().map_or(true, |needle| t.contains(needle)))
+                && project.as_ref().is_some_and(|p| workflow.project.as_ref().map_or(true, |filter| p == filter));
+            let outcome = if matches {
+                let new_title = workflow.create_title.replace("{{title}}", title.as_deref().unwrap());
+                if new_title.trim().is_empty() {
+                    return Err(Error::InvalidDraft(format!("workflow {} produced an empty title", workflow.id)));
+                }
+                let timestamp = now();
+                tx.execute(
+                    "INSERT INTO tasks(id,title,description,project,due_at,completed,created_at,updated_at,custom_fields)
+                     VALUES(?1,?2,'',?3,NULL,0,?4,?4,'{}')",
+                    params![Uuid::new_v4().to_string(), new_title, project.as_deref().unwrap(), timestamp],
+                )?;
+                report.created += 1;
+                "created"
+            } else {
+                report.skipped += 1;
+                "skipped"
+            };
+            tx.execute(
+                "UPDATE evolution_processed SET outcome=?1 WHERE event_id=?2 AND workflow_id=?3",
+                params![outcome, event_id, workflow.id],
+            )?;
+        }
+        drop(rows);
+        drop(statement);
+        tx.execute(
+            "INSERT INTO evolution_workflow_cursors(workflow_id,last_sequence) VALUES(?1,?2)
+             ON CONFLICT(workflow_id) DO UPDATE SET last_sequence=excluded.last_sequence",
+            params![workflow.id, cursor],
+        )?;
+    }
+    Ok(report)
 }
 
 fn now() -> String { Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true) }
@@ -272,6 +344,29 @@ fn apply(config: &mut Config, change: &Change) {
         Change::RemoveReminder { id } => config.reminders.retain(|x| x.id != *id),
     }
 }
+fn validate_field_data(conn: &Connection, config: &Config) -> Result<()> {
+    if config.fields.is_empty() { return Ok(()); }
+    let mut stmt = conn.prepare("SELECT id, custom_fields FROM tasks")?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (id, json) = row?;
+        let values: Value = serde_json::from_str(&json)?;
+        let values = values.as_object().ok_or_else(|| Error::InvalidDraft(format!("任务 {id} 的自定义字段不是对象")))?;
+        for field in &config.fields {
+            if let Some(value) = values.get(&field.key) {
+                let valid = value.is_null() || match field.field_type {
+                    FieldType::Text => value.is_string(),
+                    FieldType::Number => value.is_number(),
+                    FieldType::Boolean => value.is_boolean(),
+                };
+                if !valid {
+                    return Err(Error::InvalidDraft(format!("字段 {} 与任务 {} 的现有数据类型不兼容；数据未更改", field.key, id)));
+                }
+            }
+        }
+    }
+    Ok(())
+}
 fn validate(config: &Config) -> std::result::Result<(), String> {
     let mut keys = HashSet::new();
     for field in &config.fields {
@@ -283,19 +378,22 @@ fn validate(config: &Config) -> std::result::Result<(), String> {
     }
     if config.view.group_by != "project" && !keys.contains(&config.view.group_by) { return Err(format!("unknown groupBy field: {}", config.view.group_by)); }
     if config.view.sort_after_hour.is_some_and(|h| h > 23) { return Err("sortAfterHour must be between 0 and 23".into()); }
-    if config.view.sort_field.as_ref().is_some_and(|s| s.trim().is_empty()) { return Err("sortField must not be empty".into()); }
+    if let Some(sort_field) = &config.view.sort_field {
+        if !keys.contains(sort_field) { return Err(format!("unknown sortField: {sort_field}")); }
+    }
     let mut ids = HashSet::new();
     for w in &config.workflows {
         if w.id.trim().is_empty() || !ids.insert(&w.id) || w.create_title.trim().is_empty() { return Err("workflow IDs must be nonempty and unique, and createTitle must be nonempty".into()); }
     }
     ids.clear();
+    if config.plugins.len() > 8 { return Err("at most eight code plugins may be enabled".into()); }
     for p in &config.plugins {
         if p.id.trim().is_empty() || !ids.insert(&p.id) || p.source.trim().is_empty() || p.permissions.iter().any(|x| x.trim().is_empty()) { return Err("plugin IDs and source must be nonempty, IDs unique, and permissions nonempty".into()); }
     }
     ids.clear();
     for r in &config.reminders {
         let mut days = HashSet::new();
-        if r.id.trim().is_empty() || !ids.insert(&r.id) || r.label.trim().is_empty() || r.timezone.trim().is_empty() || r.hour > 23 || r.minute > 59 || r.days_of_week.is_empty() || r.days_of_week.iter().any(|d| !(1..=7).contains(d) || !days.insert(*d)) { return Err("invalid reminder: require unique ID, label, timezone, valid time and unique weekdays 1 through 7".into()); }
+        if r.id.trim().is_empty() || !ids.insert(&r.id) || r.label.trim().is_empty() || r.timezone.parse::<chrono_tz::Tz>().is_err() || r.hour > 23 || r.minute > 59 || r.days_of_week.is_empty() || r.days_of_week.iter().any(|d| !(1..=7).contains(d) || !days.insert(*d)) { return Err("invalid reminder: require unique ID, label, IANA timezone, valid time and unique weekdays 1 through 7".into()); }
     }
     Ok(())
 }
@@ -348,16 +446,19 @@ mod tests {
         init_tasks(&path);
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch("INSERT INTO tasks VALUES ('task', 'Ship', '', 'work', NULL, 1, 't', 't', '{\"legacy\":42}');
-            INSERT INTO task_events(id, task_id, kind, occurred_at) VALUES ('event-1', 'task', 'task.completed', 't'), ('event-deleted', 'deleted', 'task.completed', 't');").unwrap();
+            INSERT INTO task_events(id, task_id, kind, occurred_at) VALUES ('event-before', 'task', 'task.completed', 't');").unwrap();
         drop(conn);
         let mut store = Store::open(&path).unwrap();
         let id = store.active().unwrap().id;
         let draft = store.draft("follow up".into(), id, vec![Change::UpsertWorkflow { workflow: workflow() }]).unwrap();
         store.activate(&draft.id, id).unwrap();
+        assert_eq!(store.process_events().unwrap().created, 0, "new workflows must not replay old completions");
+        store.conn.execute_batch("INSERT INTO task_events(id, task_id, kind, occurred_at) VALUES
+            ('event-1', 'task', 'task.completed', 't'), ('event-deleted', 'deleted', 'task.completed', 't');").unwrap();
         assert_eq!(store.process_events().unwrap(), ProcessReport { created: 1, skipped: 1, already_processed: 0 });
         drop(store);
         let mut store = Store::open(&path).unwrap();
-        assert_eq!(store.process_events().unwrap(), ProcessReport { created: 0, skipped: 0, already_processed: 2 });
+        assert_eq!(store.process_events().unwrap(), ProcessReport::default());
         let count: i64 = store.conn.query_row("SELECT count(*) FROM tasks WHERE title = 'Next: Ship' AND project = 'work'", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 1);
         let json: String = store.conn.query_row("SELECT custom_fields FROM tasks WHERE id = 'task'", [], |r| r.get(0)).unwrap();
@@ -369,13 +470,13 @@ mod tests {
         let path = dir.path().join("db.sqlite");
         init_tasks(&path);
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("INSERT INTO tasks VALUES ('task', 'Ship', '', 'work', NULL, 1, 't', 't', '{}');
-            INSERT INTO task_events(id, task_id, kind, occurred_at) VALUES ('event-1', 'task', 'task.completed', 't');").unwrap();
+        conn.execute_batch("INSERT INTO tasks VALUES ('task', 'Ship', '', 'work', NULL, 1, 't', 't', '{}');").unwrap();
         drop(conn);
         let mut store = Store::open(&path).unwrap();
         let id = store.active().unwrap().id;
         let draft = store.draft("follow up".into(), id, vec![Change::UpsertWorkflow { workflow: workflow() }]).unwrap();
         store.activate(&draft.id, id).unwrap();
+        store.conn.execute_batch("INSERT INTO task_events(id, task_id, kind, occurred_at) VALUES ('event-1', 'task', 'task.completed', 't');").unwrap();
         store.conn.execute_batch("CREATE TRIGGER fail_processed BEFORE INSERT ON evolution_processed BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
         assert!(store.process_events().is_err());
         let tasks: i64 = store.conn.query_row("SELECT count(*) FROM tasks", [], |r| r.get(0)).unwrap();
@@ -383,5 +484,30 @@ mod tests {
         assert_eq!((tasks, markers), (1, 0));
         store.conn.execute_batch("DROP TRIGGER fail_processed;").unwrap();
         assert_eq!(store.process_events().unwrap().created, 1);
+    }
+    #[test]
+    fn incompatible_field_migration_and_rollback_preserve_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        init_tasks(&path);
+        let mut store = Store::open(&path).unwrap();
+        store.conn.execute("INSERT INTO tasks VALUES ('task', 'Read', '', '', NULL, 0, 't', 't', ?1)", [r#"{"energy":2}"#]).unwrap();
+        let initial = store.active().unwrap();
+        let field = Field { key: "energy".into(), label: "Energy".into(), field_type: FieldType::Number, default: None };
+        let draft = store.draft("add energy".into(), initial.id, vec![Change::UpsertField { field: field.clone() }]).unwrap();
+        let numeric = store.activate(&draft.id, initial.id).unwrap();
+        let mut text_field = field;
+        text_field.field_type = FieldType::Text;
+        let incompatible = store.draft("change type".into(), numeric.id, vec![Change::UpsertField { field: text_field }]).unwrap();
+        assert!(matches!(store.activate(&incompatible.id, numeric.id), Err(Error::InvalidDraft(_))));
+        assert!(store.get_draft(&incompatible.id).unwrap().error.is_some());
+        assert_eq!(store.active().unwrap().id, numeric.id);
+        let removed = store.draft("hide energy".into(), numeric.id, vec![Change::RemoveField { key: "energy".into() }]).unwrap();
+        let without_field = store.activate(&removed.id, numeric.id).unwrap();
+        store.conn.execute("UPDATE tasks SET custom_fields = ?1 WHERE id = 'task'", [r#"{"energy":"high"}"#]).unwrap();
+        assert!(matches!(store.rollback(numeric.id, without_field.id), Err(Error::InvalidDraft(_))));
+        assert_eq!(store.active().unwrap().id, without_field.id);
+        let data: String = store.conn.query_row("SELECT custom_fields FROM tasks WHERE id = 'task'", [], |row| row.get(0)).unwrap();
+        assert_eq!(data, r#"{"energy":"high"}"#);
     }
 }

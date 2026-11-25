@@ -1,0 +1,7 @@
+/target/
+/node_modules/
+/ui/node_modules/
+/ui/dist/
+/src-tauri/binaries/
+/src-tauri/gen/
+/src-tauri/icons/generated/

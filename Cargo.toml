@@ -1,0 +1,3 @@
+[workspace]
+resolver = "2"
+members = ["src-tauri", "crates/todo-core", "crates/calendar-import", "crates/evolution-store", "crates/model-agent", "crates/plugin-sandbox", "crates/reminder-service"]

@@ -1,0 +1,9 @@
+[package]
+name = "plugin-lifecycle-prototype"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rquickjs = { version = "=0.14.0", default-features = false, features = ["std"] }
+serde_json = "1"
