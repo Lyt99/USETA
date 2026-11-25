@@ -5,6 +5,7 @@
 ## 交付物与阻塞
 
 - `npm run app:build` 成功生成 Windows x64 NSIS 安装包：`target/release/bundle/nsis/自进化待办_0.1.0_x64-setup.exe`，构建输出大小约 4.85 MiB。安装包未签名；默认 WebView2 引导方式在机器缺少运行时时需要联网。
+- 生成的 NSIS 脚本声明按当前用户安装，将 `evolving-todo.exe` 和 `plugin-sandbox-worker.exe` 放在同一安装目录；这是构建脚本检查，安装后的文件布局尚未实测。
 - 直接启动 `target/release/evolving-todo.exe` 被本机管理员策略阻止，系统报告 `os error 786`；生成的 NSIS 安装程序也报告被管理员策略阻止。此前 WebView 原型遇到相同限制。没有修改、绕过或要求关闭系统策略；安装后启动、真实 WebView 界面和完整端到端流程需要在允许程序运行的 Windows 环境继续验证。
 - 一次桌面逻辑测试误用了安装构建产生的 release worker，该 worker 也被系统策略以 `os error 786` 阻止；测试改为使用对应 debug profile 的 worker 后，该项定向重测通过。此前六项宿主逻辑测试是在 debug worker 下通过的，release worker 在本机不可执行这一限制仍然存在。
 - 另行尝试为产品沙箱运行原生文件、回环网络、进程和凭据探针时，探针测试程序也在启动前被同一系统策略阻止。探针没有产生隔离结论；未将未经验证的探针代码纳入产品。
