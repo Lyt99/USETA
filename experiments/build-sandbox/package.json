@@ -1,0 +1,12 @@
+{
+  "name": "build-sandbox-probe",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Controlled security probe for untrusted source compilation",
+  "scripts": {
+    "probe": "node probe.cjs"
+  },
+  "dependencies": {
+    "esbuild": "0.28.2"
+  }
+}
