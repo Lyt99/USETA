@@ -1,6 +1,6 @@
 # 自进化待办（Windows 实验版）
 
-这是一个本地优先、单用户的 Tauri 2 待办应用。当前交付包含源码与 Windows x64 安装包；本机的管理员策略阻止启动安装程序和桌面程序，所以安装后完整操作尚未验收。**请先在允许该程序运行的 Windows 测试环境中验收，不要用于唯一一份重要数据。** 具体证据、替身和缺口见 [实现与验证状态](docs/implementation-status.md)，产品目标及后续设计见 [产品方案](docs/product.md)。
+这是一个本地优先、单用户的 Tauri 2 待办应用。当前源码的 Windows 桌面程序已在本机直接启动，主界面及事件监听权限已检查；安装和完整业务流程仍待验收。**请先在测试环境中验收，不要用于唯一一份重要数据。** 具体证据、替身和缺口见 [实现与验证状态](docs/implementation-status.md)，产品目标及后续设计见 [产品方案](docs/product.md)。
 
 ## 安装与使用
 
@@ -36,4 +36,4 @@ npm run app:dev
 npm run app:build
 ```
 
-`prepare:worker:dev` 先构建并放置与目标架构匹配的 sidecar，是桌面构建和测试的前置步骤；`app:dev` 和 `app:build` 会自行准备对应 sidecar。当前 Windows x64 构建已成功，实际安装和启动仍需在不受本机策略阻止的环境验证。
+`prepare:worker:dev` 先构建并放置与目标架构匹配的 sidecar，是桌面构建和测试的前置步骤；`app:dev` 和 `app:build` 会自行准备对应 sidecar。当前 Windows x64 桌面程序已直接启动，实际安装和完整业务流程仍需验证。
