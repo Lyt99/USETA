@@ -59,7 +59,9 @@ Tauri 在 Windows 支持 NSIS `.exe` 和 MSI 安装包。[13] 它使用 WebView2
 | Tauri + Rust 宿主 | 原生 WebView、Windows/macOS/Android 官方开发路径 | **当前首选**。Windows 安装包与隔离机制仍需实测；Android 插件、后台运行、代码分发和系统限制需单独验证。 |
 | Electron + 自有宿主 | Node 生态、跨 Windows/macOS 打包、Chromium 渲染进程沙箱 | 根据用户偏好不作为首选；保留为比较项。包体和内存成本通常受内置运行时影响，具体差距须实测；不支持直接打包 Android。[1][5] |
 
-Agent 首选 Rust 中的轻量模型适配器与受控任务循环：由宿主调用模型 API，返回结构化候选，工具接口只暴露明确的读写能力。Pi SDK 作为备选，因其运行于 Node/Bun，需另行随包提供运行时或 sidecar；其官方仓库明确指出 Pi 本身不限制文件、进程、网络或凭据访问。[6][14] 首版先避免引入额外 Node 运行时；如果之后有复用 Pi 的充分收益，再评估打包和权限边界。DSH 类组件尚未核实具体版本、许可证及运行边界，暂不列为依赖。
+Agent 首选 Rust 中的轻量模型适配器与受控任务循环：由宿主调用模型 API，返回结构化候选，工具接口只暴露明确的读写能力。Pi SDK 作为备选，因其运行于 Node/Bun，需另行随包提供运行时或 sidecar；其官方仓库明确指出 Pi 本身不限制文件、进程、网络或凭据访问。[6][14] 首版先避免引入额外 Node 运行时。
+
+DSH（DeepSeek Harness）也值得评估：它以 TypeScript/Node.js 和 Cordis 构建 Agent 插件系统，官方桌面壳使用 Electron；可以研究通过 sidecar 复用其 Agent，但需要携带 Node 运行时，且 DSH 默认信任运行中的插件。DSH 的进程沙箱主要表达文件访问策略，Windows 后端官方标注为部分隔离；它不能直接满足本产品针对不可信生成代码的完整隔离要求。[23][24] 项目尚处开发者预览，复用成本和许可证兼容细节需进一步验证。
 
 版本快照（2026-11-25，公开 registry 元数据）：Tauri Rust crate 2.12.7、Tauri JS API 包 2.12.5；Wasmtime 51.0.0/Apache-2.0，wasmi 2.0.3/MIT 或 Apache-2.0，Electron 45.5.0/MIT，`cordis` 4.0.0-rc.13/MIT，Pi coding-agent 1.6.0/MIT，ical.js 2.2.1/MPL-2.0。Tauri 两个包的版本分别列示；Wasmtime 和 wasmi 均为待验证候选。版本锁定前需复核维护状态、依赖许可证、最低 Rust 版本与安全更新；这些库尚未集成或经过产品验证。[15][16]
 
@@ -206,3 +208,5 @@ flowchart LR
 20. [Windows Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
 21. [Windows AppContainer 隔离](https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-isolation)
 22. [Tauri 通知插件平台支持](https://v2.tauri.app/plugin/notification/)
+23. [DSH 架构和桌面技术栈](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/architecture.md)
+24. [DSH 进程沙箱契约及限制](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/sandbox/sandbox/README.md)

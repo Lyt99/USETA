@@ -13,6 +13,7 @@
 | 候选 | 官方能力、版本与维护证据 | 局限及本项目判断 |
 | --- | --- | --- |
 | [Cordis](https://github.com/cordiverse/cordis) | MIT；[npm latest](https://registry.npmjs.org/cordis/latest) 为 **4.0.0-rc.13**。仓库明确称仍在积极开发、API 不稳定、官方文档建设中。 | TypeScript 组合和插件生命周期框架，不是桌面安装器、产品 UI 或恶意代码沙箱。RC 和快速演化增加维护负担；独立产品仍需自建数据层、安装、更新和安全执行边界。可使用但首版收益须通过原型证明。 |
+| [DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness) | 开源 MIT，开发者预览；TypeScript/Node.js、vendored Cordis、React/Vite Web UI，桌面应用采用 Electron。提供 Agent、模型适配、工具、会话、插件和存储能力。[架构](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/architecture.md) | 可研究通过 Tauri sidecar 复用，但需要打包 Node 等运行时。插件与宿主同进程，独立插件安全边界需另建；[DSH 沙箱契约](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/sandbox/sandbox/README.md)侧重文件访问策略，Windows 后端报告部分隔离。 |
 | [Electron](https://github.com/electron/electron) | MIT；[npm latest](https://registry.npmjs.org/electron/latest) **45.5.0**；提供 Windows、macOS、Linux 桌面构建。内置 Chromium 和 Node。 | 根据用户偏好不作为首选；不提供 Android 产品壳。包体、内存和安装体验的具体差距未测。 |
 | [Tauri](https://github.com/tauri-apps/tauri) | 代码按适用文件 MIT 或 MIT/Apache-2.0；仓库标记 stable、有 CI；[Rust crate](https://crates.io/crates/tauri) **2.12.7**、[JS API](https://registry.npmjs.org/@tauri-apps%2fapi/latest) **2.12.5**，版本分别计算。提供 Windows NSIS/MSI、macOS bundle，使用系统 WebView。 | **首选候选**。Android 壳支持不等于桌面 Agent、插件及沙箱自动可用。[桌面 updater](https://v2.tauri.app/plugin/updater/) 不支持 Android/iOS；还需验证不同平台安装、通知、后台和更新。 |
 | [Pi](https://github.com/earendil-works/pi) | MIT；[npm latest](https://registry.npmjs.org/@earendil-works%2fpi-coding-agent/latest) **1.6.0**、Node ≥22.19；提供 TypeScript SDK、RPC、多个模型提供商和工具。 | 可作备选；SDK 运行于 Node/Bun，需要额外运行时或打包 sidecar，默认工具、资源发现和权限需明确收紧。首版优先验证更小的 Rust 模型适配器，避免用户另装 Node。 |
@@ -24,6 +25,8 @@
 [关键源码 `fiber.ts`](https://github.com/cordiverse/cordis/blob/main/packages/core/src/fiber.ts) 有 `PENDING/LOADING/ACTIVE/FAILED/DISPOSED/UNLOADING` 状态，收集 effect 的 disposer，并在销毁时等待相关异步卸载。它提供可组合的注册与清理机制，不证明所有插件正确释放资源，也没有把同进程插件变成低权限代码。[loader 的 README](https://github.com/cordiverse/cordis/blob/main/packages/loader/README.md) 当前仅有标题；不能据此声称已有生产部署、回滚或隔离能力。若选用，应固定版本并实测依赖失效、重复注册、异步清理失败和崩溃恢复。
 
 Pi [扩展文档](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md) 则明确：扩展与 Pi 同进程、拥有相同系统权限，可读取提示、文件、凭据和会话；扩展可注册工具、命令、事件，自动发现位置可用 `/reload`。SDK 会话有 `dispose()`、持久化和自定义工具/资源加载器；这些是 Agent 集成能力，不是本产品的安全执行承诺。
+
+DSH 的 [HMR 文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/boot/hmr/README.md)描述配置与源码重载，但默认源码观察范围为空；源码监听需配置。它也明确指出某些重新组合中导入或启动失败后，旧版本不会自动恢复。需另建不可变版本、授权、数据迁移与恢复机制，才能满足本产品目标。
 
 ## 生命周期、热重载、更新和沙箱不是同一件事
 
