@@ -5,7 +5,7 @@
 ## 交付物与阻塞
 
 - `npm run app:build` 成功生成 Windows x64 NSIS 安装包：`target/release/bundle/nsis/自进化待办_0.1.0_x64-setup.exe`，构建输出大小约 4.85 MiB。安装包未签名；默认 WebView2 引导方式在机器缺少运行时时需要联网。
-- 直接启动 `target/release/evolving-todo.exe` 被本机管理员策略阻止，系统报告 `os error 786`。此前 WebView 原型也遇到该限制。没有修改、绕过或要求关闭系统策略；安装后启动、真实 WebView 界面和完整端到端流程需要在允许程序运行的 Windows 环境继续验证。
+- 直接启动 `target/release/evolving-todo.exe` 被本机管理员策略阻止，系统报告 `os error 786`；生成的 NSIS 安装程序也报告被管理员策略阻止。此前 WebView 原型遇到相同限制。没有修改、绕过或要求关闭系统策略；安装后启动、真实 WebView 界面和完整端到端流程需要在允许程序运行的 Windows 环境继续验证。
 - 一次桌面逻辑测试误用了安装构建产生的 release worker，该 worker 也被系统策略以 `os error 786` 阻止；测试改为使用对应 debug profile 的 worker 后，该项定向重测通过。此前六项宿主逻辑测试是在 debug worker 下通过的，release worker 在本机不可执行这一限制仍然存在。
 - 另行尝试为产品沙箱运行原生文件、回环网络、进程和凭据探针时，探针测试程序也在启动前被同一系统策略阻止。探针没有产生隔离结论；未将未经验证的探针代码纳入产品。
 
@@ -30,6 +30,7 @@
 | 普通任务与 ICS 解析 | `cargo test -p todo-core -p calendar-import`：12 项通过。测试涵盖任务增删改、重开数据库、完成事件以及标准 ICS 字符串的时区和重复事件处理。 |
 | 版本和迁移 | `cargo test -p evolution-store`：4 项通过。覆盖版本冲突、重开、事件幂等与事务失败，以及字段类型不兼容时拒绝激活/回退且保留数据。 |
 | 桌面宿主逻辑 | `cargo test -p evolving-todo -- --test-threads=1`：6 项通过。其中使用构造的标准格式 ICS 验证重复导入、会议更新和数据库重开后创建准备任务；另一项实际激活手写 JS 插件，重开数据库后调用它生成按标题长度排序的自定义视图数据，并验证完成事件只创建一次后续任务。测试直接调用宿主逻辑，未启动 WebView。 |
+| 跨进程恢复 | `cargo test -p evolving-todo evolution_commands::tests::version_and_data_survive_separate_processes -- --exact --nocapture`：通过。三个独立测试进程依次创建任务和版本、重新加载并运行 JS Tab、拒绝错误插件并回退、再次启动核对旧行为和保留的数据；使用手写插件和测试数据，并未启动桌面界面或调用模型。 |
 | 沙箱 | `cargo test -p plugin-sandbox --test boundaries`：6 项通过。覆盖 JS 返回值、错误、无穷循环、内存限制、输入输出大小和未暴露 `process`/`require`/`fetch` 等全局。更早的独立原型对一个合成文件和一个回环目标做过正反对照，详见 [安全验证记录](security-validation.md)；那不是产品版本对全部文件、网络、凭据和子进程的证明。 |
 | 模型 | `cargo test -p model-agent`：4 项通过，使用本机 HTTP 替身验证请求、JSON 和错误处理。没有调用真实模型服务，也没有验证真实账户、付费和模型生成质量。 |
 | 提醒规则 | `cargo test -p reminder-service`：8 项通过，覆盖调度、时区、持久化去重及失败/未知状态。应用通知插件与安装包未完成端到端投递验收。 |
@@ -43,7 +44,7 @@
 - 未向 JS 暴露文件、网络、进程、凭据或原生系统 API；只有 `tasks.read` 可申请。能力名称由宿主校验，插件自己不能把声明变成授权。用户可查看源代码和权限，审阅本身不是安全隔离。
 - 本机通过的 JS 层测试尚未覆盖产品运行器中所有 Windows ACL、任意地址、Credential Manager、子进程创建、引擎漏洞和恶意原生逃逸。无法将其表述为通过完整安全审计；不要在扩展中处理高敏感数据，也不要给它开放网络或文件能力，直到这些边界另行验证。
 - 通知 `sent` 状态表示应用已发起系统通知调用，系统禁用通知、免打扰、应用中断等仍可能影响实际展示。无法在数据库事务中同时保证绝不重复和绝不遗漏；当前优先避免自动重复。
-- 重启测试指关闭并重新打开 SQLite 存储及重载活动版本；桌面进程重启与安装后的通知仍受系统策略阻塞，尚未验证。
+- 重启验证覆盖 SQLite 存储重开，以及三个独立测试进程之间的任务、版本和插件恢复；桌面应用自身的进程重启与安装后的通知仍受系统策略阻塞，尚未验证。
 
 ## 后续验收
 

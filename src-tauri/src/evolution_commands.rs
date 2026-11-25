@@ -182,6 +182,18 @@ pub async fn display_tasks(state: State<'_, AppState>) -> Result<DisplayResult, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    fn prepare_worker() {
+        static PREPARE: std::sync::Once = std::sync::Once::new();
+        PREPARE.call_once(|| {
+            let executable = std::env::current_exe().unwrap();
+            let profile = executable.parent().unwrap().parent().unwrap();
+            let worker = profile.join("plugin-sandbox-worker.exe");
+            assert!(worker.is_file(), "run npm run prepare:worker:dev before tests");
+            std::fs::copy(worker, executable.parent().unwrap().join("plugin-sandbox-worker.exe")).unwrap();
+        });
+    }
+
 
     #[test]
     fn sandbox_budget_limits_concurrency_and_rate() {
@@ -200,12 +212,7 @@ mod tests {
         use evolution_store::{Field, FieldType, Plugin, View, ViewKind, Workflow, WorkflowEvent};
         use todo_core::{NewTask, Store};
 
-        let executable = std::env::current_exe().unwrap();
-        let profile = executable.parent().unwrap().parent().unwrap();
-        let worker = profile.join("plugin-sandbox-worker.exe");
-        assert!(worker.is_file(), "run npm run prepare:worker:dev before tests");
-        let destination = executable.parent().unwrap().join("plugin-sandbox-worker.exe");
-        std::fs::copy(worker, destination).unwrap();
+        prepare_worker();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tasks.sqlite3");
         let mut tasks = Store::open(&path).unwrap();
@@ -244,5 +251,83 @@ mod tests {
         let view = serde_json::to_value(view.unwrap()).unwrap();
         assert_eq!(view["label"], "Title length");
         assert_eq!(view["root"]["children"][0]["taskId"], notes.id);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn version_and_data_survive_separate_processes() {
+        prepare_worker();
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("tasks.sqlite3");
+        let executable = std::env::current_exe().unwrap();
+        for phase in ["create", "verify-and-rollback", "verify-rollback"] {
+            let output = std::process::Command::new(&executable)
+                .args(["--ignored", "--exact", "evolution_commands::tests::cross_process_child", "--nocapture"])
+                .env("EVOLVING_TODO_TEST_DATABASE", &database)
+                .env("EVOLVING_TODO_TEST_PHASE", phase)
+                .output().unwrap();
+            assert!(output.status.success(), "{phase}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "child fixture did not run: {phase}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "fixture invoked by version_and_data_survive_separate_processes"]
+    fn cross_process_child() {
+        use evolution_store::{Field, FieldType, Plugin, View, ViewKind, Workflow, WorkflowEvent};
+        use todo_core::{NewTask, Store};
+
+        let Some(path) = std::env::var_os("EVOLVING_TODO_TEST_DATABASE") else { return; };
+        let phase = std::env::var("EVOLVING_TODO_TEST_PHASE").unwrap();
+        let mut tasks = Store::open(&path).unwrap();
+        let mut evolution = evolution_store::Store::open(&path).unwrap();
+        match phase.as_str() {
+            "create" => {
+                let task = tasks.create_task(NewTask { title: "read a book".into(), description: String::new(), project: "books".into(), due_at: None, custom_fields: json!({"energy":1}).as_object().unwrap().clone() }).unwrap();
+                let initial = evolution.active().unwrap();
+                let plugin = Plugin { id: "custom-view".into(), permissions: vec!["tasks.read".into()], source: "function run(input) { return {order: input.tasks.map(t => t.id), view: {label:'Custom',root:{type:'group',title:'Tasks',children:input.tasks.map(t => ({type:'task',taskId:t.id}))}}}; }".into() };
+                let draft = evolution.draft("change view, field, workflow and plugin".into(), initial.id, vec![
+                    Change::SetView { view: View { kind: ViewKind::Board, group_by: "project".into(), sort_field: Some("energy".into()), sort_ascending: Some(true), sort_after_hour: Some(20) } },
+                    Change::UpsertField { field: Field { key: "energy".into(), label: "Energy".into(), field_type: FieldType::Number, default: None } },
+                    Change::UpsertWorkflow { workflow: Workflow { id: "notes".into(), event: WorkflowEvent::TaskCompleted, title_contains: Some("read".into()), project: None, create_title: "Notes: {{title}}".into() } },
+                    Change::UpsertPlugin { plugin },
+                ]).unwrap();
+                validate_plugins(&draft.config.plugins).unwrap();
+                evolution.activate(&draft.id, initial.id).unwrap();
+                tasks.set_task_completed(&task.id, true).unwrap();
+                assert_eq!(evolution.process_events().unwrap().created, 1);
+            }
+            "verify-and-rollback" => {
+                let all = tasks.list_tasks().unwrap();
+                let reading = all.iter().find(|task| task.title == "read a book").unwrap();
+                assert!(reading.completed);
+                assert_eq!(reading.custom_fields["energy"], 1);
+                assert_eq!(all.iter().filter(|task| task.title == "Notes: read a book").count(), 1);
+                assert_eq!(evolution.process_events().unwrap().created, 0);
+                let active = evolution.active().unwrap();
+                assert_eq!(active.config.view.kind, ViewKind::Board);
+                assert_eq!(active.config.view.sort_field.as_deref(), Some("energy"));
+                let output = run_plugin(&active.config.plugins[0].source, &json!({"tasks":all,"hour":21}).to_string()).unwrap();
+                let (_, view) = decode_plugin_output("custom-view", &output, &all).unwrap();
+                assert_eq!(view.unwrap().label, "Custom");
+                let mut invalid = active.config.plugins[0].clone();
+                invalid.source = "function run(input) {".into();
+                let broken = evolution.draft("bad plugin".into(), active.id, vec![Change::UpsertPlugin { plugin: invalid }]).unwrap();
+                assert!(validate_plugins(&broken.config.plugins).is_err());
+                assert_eq!(evolution.active().unwrap().id, active.id);
+                let first = evolution.list_versions().unwrap()[0].id;
+                evolution.rollback(first, active.id).unwrap();
+            }
+            "verify-rollback" => {
+                let active = evolution.active().unwrap();
+                assert_eq!(active.config.view.kind, ViewKind::List);
+                assert!(active.config.plugins.is_empty());
+                let all = tasks.list_tasks().unwrap();
+                assert_eq!(all.iter().find(|task| task.title == "read a book").unwrap().custom_fields["energy"], 1);
+                assert_eq!(all.iter().filter(|task| task.title == "Notes: read a book").count(), 1);
+            }
+            _ => panic!("unknown test phase"),
+        }
     }
 }
