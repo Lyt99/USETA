@@ -187,7 +187,7 @@ mod tests {
         assert_eq!(calendar.import("work", report(event("计划会", 0)), now).unwrap().prepared, 1);
         assert_eq!(calendar.import("work", report(event("计划会", 0)), now).unwrap().unchanged, 1);
         let task = tasks.list_tasks().unwrap().pop().unwrap();
-        let input = UpdateTask { title: "自己的准备内容".into(), description: task.description, project: task.project,
+        let input = UpdateTask { title: "自己的准备内容".into(), description: task.description, project: task.project, list_id: task.list_id,
             due_at: task.due_at, custom_fields: task.custom_fields };
         tasks.update_task(&task.id, input).unwrap();
         calendar.import("work", report(event("更新后的会议", 1)), now).unwrap();

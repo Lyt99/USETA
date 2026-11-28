@@ -1,14 +1,17 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { CalendarPanel } from './CalendarPanel';
-import { EvolutionPanel } from './EvolutionPanel';
+import { useEffect, useRef, useState } from 'react';
+import { confirmAction } from './confirm';
+import { Icon } from './Icon';
+import { PluginManager } from './PluginManager';
 import { PluginView } from './PluginView';
 import { TaskCard } from './TaskCard';
 import { TaskForm } from './TaskForm';
+import { builtinPlugins } from './plugins';
 import type { Version } from './evolution';
-import type { DisplayResult, PluginView as PluginViewData } from './pluginTypes';
-import type { Task, TaskInput } from './types';
+import type { BuiltinPlugin, BuiltinPluginState, PluginContext } from './pluginHost';
+import type { DisplayResult, PluginTaskForm, PluginView as PluginViewData } from './pluginTypes';
+import type { Task, TaskInput, TaskList } from './types';
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -21,18 +24,99 @@ export default function App() {
   const [haveTasks, setHaveTasks] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [view, setView] = useState<'list' | 'board'>('list');
-  const [project, setProject] = useState('all');
+  const [lists, setLists] = useState<TaskList[]>([]);
+  const [listsLoading, setListsLoading] = useState(true);
+  const [listsError, setListsError] = useState('');
+  const [selectedList, setSelectedList] = useState('all');
   const [editor, setEditor] = useState<Task | 'new' | null>(null);
-  const [section, setSection] = useState<string>('tasks');
+  const [section, setSection] = useState<string>('builtin:tasks');
   const [activeVersion, setActiveVersion] = useState<Version | null>(null);
   const [clock, setClock] = useState(Date.now());
-  const [pluginViews, setPluginViews] = useState<PluginViewData[]>([]);
+  const [pluginDisplay, setPluginDisplay] = useState<{ views: PluginViewData[]; versionId: number } | null>(null);
+  const [builtinStates, setBuiltinStates] = useState<BuiltinPluginState[] | null>(null);
+  const [pluginSettingsLoading, setPluginSettingsLoading] = useState(true);
+  const [pluginSettingsBusy, setPluginSettingsBusy] = useState<string | null>(null);
+  const [pluginSettingsError, setPluginSettingsError] = useState('');
+  const pluginSettingsSequence = useRef(0);
+  const pluginChangePending = useRef(false);
   const loadSequence = useRef(0);
+  const listLoadSequence = useRef(0);
 
-  function updateViews(views: PluginViewData[]) {
-    setPluginViews(views);
-    setSection(current => current.startsWith('plugin:') && !views.some(view => `plugin:${view.pluginId}` === current) ? 'tasks' : current);
+  function updateViews(display: { views: PluginViewData[]; versionId: number } | null) {
+    setPluginDisplay(display);
+    setSection(current => current.startsWith('plugin:') && !display?.views.some(view => `plugin:${view.pluginId}` === current) ? 'builtin:tasks' : current);
+  }
+
+  async function loadBuiltinStates() {
+    const sequence = ++pluginSettingsSequence.current;
+    setPluginSettingsLoading(true);
+    setPluginSettingsError('');
+    try {
+      const states = await invoke<BuiltinPluginState[]>('list_builtin_plugins');
+      if (sequence === pluginSettingsSequence.current) setBuiltinStates(states);
+    } catch (failure) {
+      if (sequence === pluginSettingsSequence.current) setPluginSettingsError(`无法加载插件状态：${errorText(failure)}`);
+    } finally {
+      if (sequence === pluginSettingsSequence.current) setPluginSettingsLoading(false);
+    }
+  }
+
+  async function setBuiltinEnabled(id: BuiltinPlugin['id'], enabled: boolean) {
+    if (pluginChangePending.current) return;
+    setSection('manager');
+    pluginChangePending.current = true;
+    ++pluginSettingsSequence.current;
+    setPluginSettingsBusy(id);
+    setPluginSettingsError('');
+    try {
+      const state = await invoke<BuiltinPluginState>('set_builtin_plugin_enabled', { id, enabled });
+      setBuiltinStates(current => current?.map(item => item.id === state.id ? state : item) ?? null);
+    } catch (failure) {
+      try {
+        setBuiltinStates(await invoke<BuiltinPluginState[]>('list_builtin_plugins'));
+      } catch {
+        setBuiltinStates(null);
+      }
+      setPluginSettingsError(`插件状态保存未确认，请检查显示结果：${errorText(failure)}`);
+    } finally {
+      pluginChangePending.current = false;
+      setPluginSettingsBusy(null);
+    }
+  }
+
+  async function loadLists() {
+    const sequence = ++listLoadSequence.current;
+    setListsLoading(true); setListsError('');
+    try {
+      const result = await invoke<TaskList[]>('list_task_lists');
+      if (sequence === listLoadSequence.current) setLists(result);
+    } catch (failure) {
+      if (sequence === listLoadSequence.current) setListsError(`无法加载清单：${errorText(failure)}`);
+    } finally {
+      if (sequence === listLoadSequence.current) setListsLoading(false);
+    }
+  }
+
+  async function createList(name: string) {
+    const created = await invoke<TaskList>('create_task_list', { name });
+    ++listLoadSequence.current; setListsLoading(false); setListsError('');
+    setLists(current => [...current.filter(list => list.id !== created.id), created]);
+    return created;
+  }
+
+  async function renameList(id: string, name: string) {
+    const renamed = await invoke<TaskList>('rename_task_list', { id, name });
+    ++listLoadSequence.current; setListsLoading(false); setListsError('');
+    setLists(current => current.map(list => list.id === id ? renamed : list));
+    return renamed;
+  }
+
+  async function deleteList(id: string) {
+    await invoke<void>('delete_task_list', { id });
+    ++listLoadSequence.current; setListsLoading(false); setListsError('');
+    setLists(current => current.filter(list => list.id !== id));
+    setSelectedList(current => current === id ? 'inbox' : current);
+    await loadTasks();
   }
 
   async function loadTasks() {
@@ -42,16 +126,16 @@ export default function App() {
     try {
       const result = await invoke<DisplayResult>('display_tasks');
       if (sequence !== loadSequence.current) return;
-      setTasks(result.tasks); updateViews(result.views); setHaveTasks(true);
+      setTasks(result.tasks); updateViews({ views: result.views, versionId: result.versionId }); setHaveTasks(true);
     } catch (failure) {
       try {
         const fallback = await invoke<Task[]>('list_tasks');
         if (sequence !== loadSequence.current) return;
-        setTasks(fallback); updateViews([]); setHaveTasks(true);
+        setTasks(fallback); updateViews(null); setHaveTasks(true);
         setError(`显示扩展未执行，当前显示原始任务：${errorText(failure)}`);
       } catch (fallback) {
         if (sequence !== loadSequence.current) return;
-        setHaveTasks(false); updateViews([]); setError(`无法加载任务：${errorText(fallback)}`);
+        setHaveTasks(false); updateViews(null); setError(`无法加载任务：${errorText(fallback)}`);
       }
     } finally {
       if (sequence === loadSequence.current) setLoading(false);
@@ -59,7 +143,9 @@ export default function App() {
   }
   useEffect(() => {
     void loadTasks();
-    void invoke<Version>('get_evolution').then(version => { setActiveVersion(version); setView(version.config.view.kind); })
+    void loadLists();
+    void loadBuiltinStates();
+    void invoke<Version>('get_evolution').then(setActiveVersion)
       .catch(failure => setError(`无法加载应用版本：${errorText(failure)}`));
     let disposed = false;
     let unlisten: (() => void) | undefined;
@@ -69,37 +155,6 @@ export default function App() {
     return () => { disposed = true; unlisten?.(); window.clearInterval(timer); };
   }, []);
 
-  const projects = useMemo(() => [...new Set(tasks.map(task => task.project).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-CN')), [tasks]);
-  const visible = useMemo(() => {
-    const result = tasks.filter(task => project === 'all' || (project === 'unassigned' ? !task.project : task.project === project.slice(8)));
-    const config = activeVersion?.config.view;
-    if (config?.sortField && (config.sortAfterHour === undefined || new Date(clock).getHours() >= config.sortAfterHour)) {
-      const field = activeVersion?.config.fields.find(item => item.key === config.sortField);
-      const key = config.sortField;
-      result.sort((a, b) => {
-        const left = a.customFields[key] ?? field?.default;
-        const right = b.customFields[key] ?? field?.default;
-        if (left === undefined || left === null) return right === undefined || right === null ? 0 : 1;
-        if (right === undefined || right === null) return -1;
-        const comparison = typeof left === 'number' && typeof right === 'number' ? left - right : String(left).localeCompare(String(right), 'zh-CN');
-        return config.sortAscending === false ? -comparison : comparison;
-      });
-    }
-    return result;
-  }, [tasks, project, activeVersion, clock]);
-  const groups = useMemo(() => {
-    const result = new Map<string, Task[]>();
-    for (const task of visible) {
-      const key = activeVersion?.config.view.groupBy || 'project';
-      const value = key === 'project' ? task.project : task.customFields[key] ?? activeVersion?.config.fields.find(field => field.key === key)?.default;
-      const name = value === undefined || value === null ? '' : String(value);
-      const group = result.get(name) ?? [];
-      group.push(task);
-      result.set(name, group);
-    }
-    return [...result.entries()].sort(([a], [b]) => a.localeCompare(b, 'zh-CN'));
-  }, [visible, activeVersion]);
-  const remaining = tasks.filter(task => !task.completed).length;
 
   async function save(input: TaskInput) {
     setBusy(true); setError('');
@@ -110,6 +165,10 @@ export default function App() {
       setEditor(null);
     } catch (failure) { setError(`保存失败：${errorText(failure)}`); }
     finally { setBusy(false); }
+  }
+  async function createPluginTask(pluginId: string, expectedForm: PluginTaskForm, title: string, expectedVersion: number) {
+    await invoke<Task>('create_plugin_task', { pluginId, expectedForm, title, expectedVersion });
+    await loadTasks();
   }
   async function toggle(task: Task) {
     setBusy(true); setError('');
@@ -123,32 +182,52 @@ export default function App() {
     finally { setBusy(false); }
   }
   async function remove(task: Task) {
-    if (!window.confirm(`确定删除“${task.title}”吗？此操作无法撤销。`)) return;
+    try {
+      if (!await confirmAction(`确定删除“${task.title}”吗？此操作无法撤销。`)) return;
+    } catch (failure) { setError(`无法显示确认窗口：${errorText(failure)}`); return; }
     setBusy(true); setError('');
     try { await invoke<void>('delete_task', { id: task.id }); await loadTasks(); }
     catch (failure) { setError(`删除失败：${errorText(failure)}`); }
     finally { setBusy(false); }
   }
-  const card = (task: Task) => <TaskCard key={task.id} task={task} fields={activeVersion?.config.fields ?? []} busy={busy} onToggle={toggle} onEdit={setEditor} onDelete={remove} />;
-  const selectedPluginView = pluginViews.find(item => `plugin:${item.pluginId}` === section);
+  const listNames = new Map(lists.map(list => [list.id, list.name]));
+  const card = (task: Task) => <TaskCard key={task.id} task={task} fields={activeVersion?.config.fields ?? []} listName={task.listId ? listNames.get(task.listId) : '收集箱'} busy={busy} onToggle={toggle} onEdit={setEditor} onDelete={remove} />;
+  const context: PluginContext = {
+    tasks, loading, haveTasks, busy, error, activeVersion, clock, editor, setEditor, lists, listsLoading, listsError,
+    selectedList, setSelectedList, reloadLists: loadLists, createList, renameList, deleteList,
+    features: [
+      ...builtinPlugins.map(plugin => ({ kind: 'builtin' as const, id: plugin.id, label: plugin.label })),
+      ...(pluginDisplay?.views ?? []).map(view => ({ kind: 'plugin' as const, id: view.pluginId, label: view.label }))
+    ],
+    reloadTasks: loadTasks,
+    onActivated: async version => { setActiveVersion(version); await loadTasks(); },
+    renderTask: card
+  };
+  const tabs = [
+    ...builtinPlugins.filter(plugin => builtinStates?.some(state => state.id === plugin.id && state.enabled)).map(plugin => ({
+      id: `builtin:${plugin.id}`, label: plugin.label, icon: plugin.icon, badge: plugin.badge?.(context) ?? null,
+      content: <plugin.Component {...context} />
+    })),
+    ...(pluginDisplay?.views ?? []).map(item => ({
+      id: `plugin:${item.pluginId}`, label: item.label, icon: 'blocks' as const, badge: null,
+      content: <PluginView view={item} versionId={pluginDisplay!.versionId} tasks={tasks} renderTask={card} createTask={createPluginTask} />
+    }))
+  ];
+  const currentSection = section === 'manager' ? 'manager' : tabs.some(tab => tab.id === section) ? section : builtinStates ? tabs[0]?.id ?? 'manager' : 'manager';
+  const selectedTab = tabs.find(tab => tab.id === currentSection);
 
   return <div className="app-shell">
-    <aside className="sidebar"><div className="brand"><span className="brand-mark">✓</span><div><strong>待办</strong><small>YOUR WORKSPACE</small></div></div><div className="sidebar-section"><span className="sidebar-caption">工作空间</span>
-      <button className={`sidebar-nav${section === 'tasks' ? ' active' : ''}`} onClick={() => setSection('tasks')}>我的任务</button>
-      <button className={`sidebar-nav${section === 'evolution' ? ' active' : ''}`} onClick={() => setSection('evolution')}>改造应用</button>
-      <button className={`sidebar-nav${section === 'calendar' ? ' active' : ''}`} onClick={() => setSection('calendar')}>导入日历</button>
-      {pluginViews.map(item => <button key={item.pluginId} className={`sidebar-nav${section === `plugin:${item.pluginId}` ? ' active' : ''}`} onClick={() => setSection(`plugin:${item.pluginId}`)}>{item.label}</button>)}
-    </div><div className="sidebar-footer"><span className="status-dot" /> 本地工作空间</div></aside>
-    <main className="workspace"><header className="topbar"><div className="breadcrumb">工作空间 <span>/</span> <strong>{section === 'tasks' ? '我的任务' : section === 'evolution' ? '改造应用' : section === 'calendar' ? '导入日历' : selectedPluginView?.label}</strong></div><span className="local-badge"><span className="status-dot" /> 本地保存</span></header>
-      {section === 'tasks' ? <div className="content"><div className="page-heading"><div><span className="eyebrow">YOUR TASKS</span><h1>我的任务</h1><p>把想做的事，变成完成的事。</p></div><button className="button primary new-button" onClick={() => setEditor('new')} disabled={busy || !haveTasks}><span aria-hidden="true">＋</span> 新建任务</button></div>
-        <div className="summary"><div><span className="summary-label">全部任务</span><strong>{loading || !haveTasks ? '—' : tasks.length}</strong></div><div className="summary-divider" /><div><span className="summary-label">待完成</span><strong>{loading || !haveTasks ? '—' : remaining}</strong></div><div className="summary-divider" /><div><span className="summary-label">已完成</span><strong>{loading || !haveTasks ? '—' : tasks.length - remaining}</strong></div></div>
-        <section className="task-section" aria-label="任务"><div className="toolbar"><div className="view-switch" aria-label="视图切换"><button className={view === 'list' ? 'active' : ''} aria-pressed={view === 'list'} onClick={() => setView('list')}>☰ <span>列表</span></button><button className={view === 'board' ? 'active' : ''} aria-pressed={view === 'board'} onClick={() => setView('board')}>▥ <span>看板</span></button></div><label className="filter-label">项目 <select value={project} onChange={event => setProject(event.target.value)}><option value="all">全部项目</option><option value="unassigned">未分类</option>{projects.map(name => <option key={name} value={`project:${name}`}>{name}</option>)}</select></label></div>
-          {error && <div className="error-banner" role="alert"><span>{error}</span>{!editor && <button onClick={loadTasks} disabled={loading || busy}>重新加载</button>}</div>}
-          {loading ? <div className="empty-state" role="status">正在加载任务…</div> : !haveTasks ? <div className="empty-state">任务暂不可用，请检查错误后重新加载。</div> : visible.length === 0 ? <div className="empty-state"><div className="empty-icon" aria-hidden="true">✓</div><h2>{tasks.length === 0 ? '从一件小事开始' : '这里还没有任务'}</h2><p>{tasks.length === 0 ? '创建你的第一个任务，让计划有处安放。' : '试试选择其他项目，或新建一个任务。'}</p>{tasks.length === 0 && <button className="button secondary" onClick={() => setEditor('new')}>新建任务</button>}</div> : view === 'list' ? <div className="task-list">{visible.map(card)}</div> : <div className="board">{groups.map(([name, items]) => <section className="board-column" key={name}><div className="column-heading"><h2>{name || '未分类'}</h2><span>{items.length}</span></div><div className="column-tasks">{items.map(card)}</div></section>)}</div>}
-        </section>
-      </div> : section === 'evolution' ? <EvolutionPanel active={activeVersion} onActivated={async version => { setActiveVersion(version); setView(version.config.view.kind); await loadTasks(); }} /> : section === 'calendar' ? <CalendarPanel onImported={loadTasks} /> : selectedPluginView && <PluginView view={selectedPluginView} tasks={tasks} renderTask={card} />}
+    <aside className="sidebar">
+      <nav className="sidebar-section" aria-label="主要功能">
+        {tabs.map(tab => <button type="button" key={tab.id} className={`sidebar-nav${currentSection === tab.id ? ' active' : ''}`} aria-current={currentSection === tab.id ? 'page' : undefined} onClick={() => setSection(tab.id)}><Icon name={tab.icon} /><span>{tab.label}</span>{tab.badge !== null && <span className="nav-count">{tab.badge}</span>}</button>)}
+        <button type="button" className={`sidebar-nav${currentSection === 'manager' ? ' active' : ''}`} aria-current={currentSection === 'manager' ? 'page' : undefined} onClick={() => setSection('manager')}><Icon name="blocks" /><span>插件管理</span></button>
+      </nav>
+    </aside>
+    <main className="workspace">
+      {currentSection === 'manager' ? <PluginManager plugins={builtinPlugins} states={builtinStates} loading={pluginSettingsLoading} busy={pluginSettingsBusy} error={pluginSettingsError} generated={activeVersion?.config.plugins ?? null} onRetry={() => { void loadBuiltinStates(); }} onToggle={setBuiltinEnabled} onOpenEvolution={() => setSection('builtin:evolution')} /> : currentSection !== 'builtin:evolution' ? selectedTab?.content : null}
+      {builtinStates?.some(state => state.id === 'evolution' && state.enabled) && <div hidden={currentSection !== 'builtin:evolution'}>{tabs.find(tab => tab.id === 'builtin:evolution')?.content}</div>}
     </main>
-    {editor && <TaskForm key={editor === 'new' ? 'new' : editor.id} task={editor === 'new' ? null : editor} fields={activeVersion?.config.fields ?? []} busy={busy} onCancel={() => setEditor(null)} onSave={save} />}
+    {editor && <TaskForm key={editor === 'new' ? 'new' : editor.id} task={editor === 'new' ? null : editor} fields={activeVersion?.config.fields ?? []} lists={lists} defaultListId={lists.some(list => list.id === selectedList) ? selectedList : null} busy={busy} onCancel={() => setEditor(null)} onSave={save} />}
     {editor && error && <div className="modal-error" role="alert">{error}</div>}
   </div>;
 }

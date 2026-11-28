@@ -1,0 +1,39 @@
+.agent-chat-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.agent-url { overflow-wrap: anywhere; word-break: break-all; }
+.agent-tool, .agent-pending { margin-top: 12px; }
+.agent-tool pre, .evolution-answer pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24rem; overflow-y: auto; }
+.agent-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+
+/* Conversation surfaces build on the shared palette without changing the rest of the app. */
+.evolution-chat { background: hsl(var(--canvas)); }
+.evolution-header { background: hsl(var(--surface) / .94); }
+.evolution-header-title { min-width: 0; }
+.evolution-header-title p { overflow: hidden; max-width: 24ch; text-overflow: ellipsis; white-space: nowrap; }
+.evolution-header-button.evolution-new-chat { border: 1px solid hsl(var(--line)); background: hsl(var(--surface)); color: hsl(var(--ink)); }
+.evolution-thread { width: min(100%, 900px); padding-top: 40px; }
+.evolution-composer-area { width: min(100%, 900px); }
+.evolution-welcome-icon { box-shadow: 0 10px 30px hsl(var(--accent) / .12); }
+.evolution-user-message { background: hsl(var(--accent-soft)); }
+.evolution-composer { border-radius: 18px; box-shadow: 0 8px 30px hsl(222 30% 20% / .08); }
+.evolution-composer textarea { min-height: 90px; }
+.evolution-answer .agent-candidate { margin: 12px 0; }
+.agent-candidate-header { padding: 16px 18px 0; }
+.agent-candidate-header .evolution-answer-heading { margin-bottom: 8px; }
+.agent-candidate-content { padding: 0 18px 18px; }
+.agent-pending { padding: 16px; border: 1px solid hsl(var(--accent) / .25); border-radius: 12px; background: hsl(var(--surface)); }
+.agent-tool { padding: 10px 12px; border: 1px solid hsl(var(--line)); border-radius: 9px; background: hsl(var(--surface)); }
+.agent-tool summary { cursor: pointer; color: hsl(var(--accent)); }
+.agent-tool-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; list-style: none; }
+.agent-tool-heading::-webkit-details-marker { display: none; }
+.agent-tool-heading::after { content: '⌄'; color: hsl(var(--muted)); }
+.agent-tool[open] .agent-tool-heading::after { transform: rotate(180deg); }
+.agent-tool-state { margin-left: auto; padding: 2px 8px; border-radius: 999px; background: hsl(var(--canvas)); color: hsl(var(--muted)); font-size: 11px; white-space: nowrap; }
+.agent-tool-content { margin-top: 12px; color: hsl(var(--muted)); font-size: 12px; }
+.agent-tool-content pre { margin-bottom: 0; padding: 10px; border-radius: 6px; background: hsl(var(--canvas)); color: hsl(var(--ink)); }
+.evolution-messages:focus-visible { outline: 3px solid hsl(var(--accent) / .22); outline-offset: -3px; }
+@media (max-width: 420px) {
+  .evolution-header-title p { max-width: 12ch; }
+  .evolution-header-button.evolution-new-chat { padding-inline: 8px; }
+  .evolution-thread { padding-top: 24px; }
+  .evolution-composer textarea { min-height: 68px; }
+}

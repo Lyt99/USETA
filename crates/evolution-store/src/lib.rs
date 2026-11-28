@@ -1,6 +1,8 @@
 //! Durable, reviewable configuration changes and idempotent task workflows.
 //! Plugins are inert data: this crate never evaluates their source.
 
+pub mod chat;
+
 use std::{collections::HashSet, path::Path, time::Duration};
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -256,7 +258,7 @@ fn process_workflows(tx: &Transaction<'_>, workflows: &[Workflow]) -> Result<Pro
             [&workflow.id], |row| row.get(0),
         ).optional()?.unwrap_or(0);
         let mut statement = tx.prepare(
-            "SELECT e.sequence,e.id,t.title,t.project FROM task_events e
+            "SELECT e.sequence,e.id,t.title,t.project,t.list_id FROM task_events e
              LEFT JOIN tasks t ON t.id=e.task_id
              WHERE e.kind='task.completed' AND e.sequence>?1 ORDER BY e.sequence",
         )?;
@@ -266,6 +268,7 @@ fn process_workflows(tx: &Transaction<'_>, workflows: &[Workflow]) -> Result<Pro
             let event_id: String = row.get(1)?;
             let title: Option<String> = row.get(2)?;
             let project: Option<String> = row.get(3)?;
+            let list_id: Option<String> = row.get(4)?;
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO evolution_processed(event_id,workflow_id,outcome) VALUES(?1,?2,'pending')",
                 params![event_id, workflow.id],
@@ -284,9 +287,9 @@ fn process_workflows(tx: &Transaction<'_>, workflows: &[Workflow]) -> Result<Pro
                 }
                 let timestamp = now();
                 tx.execute(
-                    "INSERT INTO tasks(id,title,description,project,due_at,completed,created_at,updated_at,custom_fields)
-                     VALUES(?1,?2,'',?3,NULL,0,?4,?4,'{}')",
-                    params![Uuid::new_v4().to_string(), new_title, project.as_deref().unwrap(), timestamp],
+                    "INSERT INTO tasks(id,title,description,project,due_at,completed,created_at,updated_at,custom_fields,list_id)
+                     VALUES(?1,?2,'',?3,NULL,0,?4,?4,'{}',?5)",
+                    params![Uuid::new_v4().to_string(), new_title, project.as_deref().unwrap(), timestamp, list_id],
                 )?;
                 report.created += 1;
                 "created"
@@ -338,7 +341,13 @@ fn apply(config: &mut Config, change: &Change) {
         Change::RemoveField { key } => config.fields.retain(|x| x.key != *key),
         Change::UpsertWorkflow { workflow } => { config.workflows.retain(|x| x.id != workflow.id); config.workflows.push(workflow.clone()); }
         Change::RemoveWorkflow { id } => config.workflows.retain(|x| x.id != *id),
-        Change::UpsertPlugin { plugin } => { config.plugins.retain(|x| x.id != plugin.id); config.plugins.push(plugin.clone()); }
+        Change::UpsertPlugin { plugin } => {
+            if let Some(existing) = config.plugins.iter_mut().find(|x| x.id == plugin.id) {
+                *existing = plugin.clone();
+            } else {
+                config.plugins.push(plugin.clone());
+            }
+        }
         Change::RemovePlugin { id } => config.plugins.retain(|x| x.id != *id),
         Change::UpsertReminder { reminder } => { config.reminders.retain(|x| x.id != reminder.id); config.reminders.push(reminder.clone()); }
         Change::RemoveReminder { id } => config.reminders.retain(|x| x.id != *id),
@@ -405,11 +414,37 @@ mod tests {
     fn init_tasks(path: &Path) {
         let conn = Connection::open(path).unwrap();
         conn.execute_batch("PRAGMA user_version = 7;
-            CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, project TEXT NOT NULL, due_at TEXT, completed INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, custom_fields TEXT NOT NULL);
+            CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, project TEXT NOT NULL, due_at TEXT, completed INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, custom_fields TEXT NOT NULL, list_id TEXT);
             CREATE TABLE task_events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, task_id TEXT NOT NULL, kind TEXT NOT NULL, occurred_at TEXT NOT NULL);").unwrap();
     }
     fn workflow() -> Workflow {
         Workflow { id: "next".into(), event: WorkflowEvent::TaskCompleted, title_contains: None, project: None, create_title: "Next: {{title}}".into() }
+    }
+    #[test]
+    fn plugin_update_preserves_order_and_rollback_restores_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        init_tasks(&path);
+        let mut store = Store::open(&path).unwrap();
+        store.conn.execute("INSERT INTO tasks VALUES ('task', 'Read', '', '', NULL, 0, 't', 't', ?1, NULL)", [r#"{"legacy":42}"#]).unwrap();
+        let initial = store.active().unwrap();
+        let first = Plugin { id: "first".into(), source: "old".into(), permissions: vec!["tasks.read".into()] };
+        let second = Plugin { id: "second".into(), source: "second".into(), permissions: vec!["tasks.read".into()] };
+        let draft = store.draft("add plugins".into(), initial.id, vec![
+            Change::UpsertPlugin { plugin: first.clone() },
+            Change::UpsertPlugin { plugin: second.clone() },
+        ]).unwrap();
+        let before = store.activate(&draft.id, initial.id).unwrap();
+        let mut updated = first.clone();
+        updated.source = "new".into();
+        let draft = store.draft("update first".into(), before.id, vec![Change::UpsertPlugin { plugin: updated.clone() }]).unwrap();
+        assert_eq!(draft.config.plugins, vec![updated.clone(), second.clone()]);
+        let after = store.activate(&draft.id, before.id).unwrap();
+        assert_eq!(after.config.plugins, vec![updated, second.clone()]);
+        let rollback = store.rollback(before.id, after.id).unwrap();
+        assert_eq!(rollback.config.plugins, vec![first, second]);
+        let data: String = store.conn.query_row("SELECT custom_fields FROM tasks WHERE id = 'task'", [], |row| row.get(0)).unwrap();
+        assert_eq!(data, r#"{"legacy":42}"#);
     }
     #[test]
     fn versions_conflicts_and_reopen() {
@@ -445,7 +480,8 @@ mod tests {
         let path = dir.path().join("db.sqlite");
         init_tasks(&path);
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("INSERT INTO tasks VALUES ('task', 'Ship', '', 'work', NULL, 1, 't', 't', '{\"legacy\":42}');
+        conn.execute_batch("INSERT INTO tasks VALUES ('task', 'Ship', '', 'work', NULL, 1, 't', 't', '{\"legacy\":42}', 'stable-list-id');
+            INSERT INTO tasks VALUES ('inbox-task', 'Inbox', '', 'work', NULL, 1, 't', 't', '{}', NULL);
             INSERT INTO task_events(id, task_id, kind, occurred_at) VALUES ('event-before', 'task', 'task.completed', 't');").unwrap();
         drop(conn);
         let mut store = Store::open(&path).unwrap();
@@ -454,13 +490,17 @@ mod tests {
         store.activate(&draft.id, id).unwrap();
         assert_eq!(store.process_events().unwrap().created, 0, "new workflows must not replay old completions");
         store.conn.execute_batch("INSERT INTO task_events(id, task_id, kind, occurred_at) VALUES
-            ('event-1', 'task', 'task.completed', 't'), ('event-deleted', 'deleted', 'task.completed', 't');").unwrap();
-        assert_eq!(store.process_events().unwrap(), ProcessReport { created: 1, skipped: 1, already_processed: 0 });
+            ('event-1', 'task', 'task.completed', 't'), ('event-inbox', 'inbox-task', 'task.completed', 't'), ('event-deleted', 'deleted', 'task.completed', 't');").unwrap();
+        assert_eq!(store.process_events().unwrap(), ProcessReport { created: 2, skipped: 1, already_processed: 0 });
         drop(store);
         let mut store = Store::open(&path).unwrap();
         assert_eq!(store.process_events().unwrap(), ProcessReport::default());
-        let count: i64 = store.conn.query_row("SELECT count(*) FROM tasks WHERE title = 'Next: Ship' AND project = 'work'", [], |r| r.get(0)).unwrap();
+        let count: i64 = store.conn.query_row("SELECT count(*) FROM tasks WHERE title = 'Next: Ship' AND project = 'work' AND list_id = 'stable-list-id'", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 1);
+        let inbox_count: i64 = store.conn.query_row("SELECT count(*) FROM tasks WHERE title = 'Next: Inbox' AND project = 'work' AND list_id IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(inbox_count, 1);
+        let follow_up_count: i64 = store.conn.query_row("SELECT count(*) FROM tasks WHERE title IN ('Next: Ship', 'Next: Inbox')", [], |r| r.get(0)).unwrap();
+        assert_eq!(follow_up_count, 2);
         let json: String = store.conn.query_row("SELECT custom_fields FROM tasks WHERE id = 'task'", [], |r| r.get(0)).unwrap();
         assert_eq!(json, "{\"legacy\":42}");
     }
@@ -470,20 +510,22 @@ mod tests {
         let path = dir.path().join("db.sqlite");
         init_tasks(&path);
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("INSERT INTO tasks VALUES ('task', 'Ship', '', 'work', NULL, 1, 't', 't', '{}');").unwrap();
+        conn.execute_batch("INSERT INTO tasks VALUES ('task', 'Ship', '', 'work', NULL, 1, 't', 't', '{}', 'stable-list-id');").unwrap();
         drop(conn);
         let mut store = Store::open(&path).unwrap();
         let id = store.active().unwrap().id;
         let draft = store.draft("follow up".into(), id, vec![Change::UpsertWorkflow { workflow: workflow() }]).unwrap();
         store.activate(&draft.id, id).unwrap();
         store.conn.execute_batch("INSERT INTO task_events(id, task_id, kind, occurred_at) VALUES ('event-1', 'task', 'task.completed', 't');").unwrap();
-        store.conn.execute_batch("CREATE TRIGGER fail_processed BEFORE INSERT ON evolution_processed BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+        store.conn.execute_batch("CREATE TRIGGER fail_processed BEFORE UPDATE ON evolution_processed BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
         assert!(store.process_events().is_err());
         let tasks: i64 = store.conn.query_row("SELECT count(*) FROM tasks", [], |r| r.get(0)).unwrap();
         let markers: i64 = store.conn.query_row("SELECT count(*) FROM evolution_processed", [], |r| r.get(0)).unwrap();
         assert_eq!((tasks, markers), (1, 0));
         store.conn.execute_batch("DROP TRIGGER fail_processed;").unwrap();
         assert_eq!(store.process_events().unwrap().created, 1);
+        let list_id: Option<String> = store.conn.query_row("SELECT list_id FROM tasks WHERE title = 'Next: Ship'", [], |r| r.get(0)).unwrap();
+        assert_eq!(list_id.as_deref(), Some("stable-list-id"));
     }
     #[test]
     fn incompatible_field_migration_and_rollback_preserve_data() {
@@ -491,7 +533,7 @@ mod tests {
         let path = dir.path().join("db.sqlite");
         init_tasks(&path);
         let mut store = Store::open(&path).unwrap();
-        store.conn.execute("INSERT INTO tasks VALUES ('task', 'Read', '', '', NULL, 0, 't', 't', ?1)", [r#"{"energy":2}"#]).unwrap();
+        store.conn.execute("INSERT INTO tasks VALUES ('task', 'Read', '', '', NULL, 0, 't', 't', ?1, NULL)", [r#"{"energy":2}"#]).unwrap();
         let initial = store.active().unwrap();
         let field = Field { key: "energy".into(), label: "Energy".into(), field_type: FieldType::Number, default: None };
         let draft = store.draft("add energy".into(), initial.id, vec![Change::UpsertField { field: field.clone() }]).unwrap();

@@ -23,6 +23,8 @@ chrono = { version = "0.4", features = ["serde"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 iana-time-zone = "0.1"
+rig-core = { version = "=0.26.0", default-features = false }
+tokio = { version = "1", features = ["macros", "sync"] }
 
 [dev-dependencies]
 tempfile = "3"

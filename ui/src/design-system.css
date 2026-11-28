@@ -1,0 +1,23 @@
+@tailwind base;
+@tailwind utilities;
+
+/* Scoped names preserve the existing application's --accent and --muted. */
+:root {
+  --ds-background: var(--surface);
+  --ds-foreground: var(--ink);
+  --ds-card: var(--surface);
+  --ds-card-foreground: var(--ink);
+  --ds-primary: var(--accent);
+  --ds-primary-foreground: 0 0% 100%;
+  --ds-secondary: var(--canvas);
+  --ds-secondary-foreground: var(--ink);
+  --ds-muted: var(--canvas);
+  --ds-muted-foreground: var(--muted);
+  --ds-accent: var(--accent-soft);
+  --ds-accent-foreground: var(--accent);
+  --ds-destructive: var(--danger);
+  --ds-destructive-foreground: 0 0% 100%;
+  --ds-border: var(--line);
+  --ds-input: var(--line);
+  --ds-ring: var(--accent);
+}

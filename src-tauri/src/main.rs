@@ -1,30 +1,61 @@
+mod agent_commands;
+mod builtin_plugins;
 mod calendar_store;
 mod evolution_commands;
 mod plugin_view;
 
+use builtin_plugins::{BuiltinPluginState, BuiltinPlugins};
 use calendar_store::{CalendarStore, ImportSummary};
 use chrono::Utc;
-use std::{fs, path::PathBuf, sync::Mutex, thread, time::Duration};
+use std::{fs, path::PathBuf, sync::{atomic::AtomicBool, Mutex}, thread, time::Duration};
 use tauri::{AppHandle, Emitter, Manager, State};
-use todo_core::{NewTask, Store, Task, UpdateTask};
+use todo_core::{NewTask, Store, Task, TaskList, UpdateTask};
 use tauri_plugin_notification::NotificationExt;
 
 struct AppState {
     store: Mutex<Store>,
+    builtin_plugins: Mutex<BuiltinPlugins>,
     calendar: Mutex<CalendarStore>,
     evolution: Mutex<evolution_store::Store>,
+    chat: Mutex<evolution_store::chat::ChatStore>,
+    agent_busy: AtomicBool,
     reminders: Mutex<reminder_service::Store>,
     directory: PathBuf,
 }
 
 fn with_store<T>(state: &State<'_, AppState>, action: impl FnOnce(&mut Store) -> todo_core::Result<T>) -> Result<T, String> {
     let mut store = state.store.lock().map_err(|_| "任务数据库暂时不可用".to_string())?;
-    action(&mut store).map_err(|error| error.to_string())
+    action(&mut store).map_err(|error| match error {
+        todo_core::Error::ListNotFound(_) => "清单不存在或已被删除。".to_string(),
+        todo_core::Error::InvalidListName => "清单名称不能为空且不能超过 100 个字符。".to_string(),
+        todo_core::Error::DuplicateListName(name) => format!("清单“{name}”已存在。"),
+        other => other.to_string(),
+    })
 }
 
 #[tauri::command]
 fn list_tasks(state: State<'_, AppState>) -> Result<Vec<Task>, String> {
     with_store(&state, |store| store.list_tasks())
+}
+
+#[tauri::command]
+fn list_task_lists(state: State<'_, AppState>) -> Result<Vec<TaskList>, String> {
+    with_store(&state, |store| store.list_task_lists())
+}
+
+#[tauri::command]
+fn create_task_list(state: State<'_, AppState>, name: String) -> Result<TaskList, String> {
+    with_store(&state, |store| store.create_task_list(&name))
+}
+
+#[tauri::command]
+fn rename_task_list(state: State<'_, AppState>, id: String, name: String) -> Result<TaskList, String> {
+    with_store(&state, |store| store.rename_task_list(&id, &name))
+}
+
+#[tauri::command]
+fn delete_task_list(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    with_store(&state, |store| store.delete_task_list(&id))
 }
 
 #[tauri::command]
@@ -54,6 +85,16 @@ fn delete_task(state: State<'_, AppState>, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn list_builtin_plugins(state: State<'_, AppState>) -> Result<Vec<BuiltinPluginState>, String> {
+    state.builtin_plugins.lock().map_err(|_| "内置插件状态暂时不可用".to_string())?.list()
+}
+
+#[tauri::command]
+fn set_builtin_plugin_enabled(state: State<'_, AppState>, id: String, enabled: bool) -> Result<BuiltinPluginState, String> {
+    state.builtin_plugins.lock().map_err(|_| "内置插件状态暂时不可用".to_string())?.set_enabled(&id, enabled)
+}
+
+#[tauri::command]
 fn import_calendar(
     state: State<'_, AppState>,
     source: String,
@@ -62,9 +103,10 @@ fn import_calendar(
     window_start: String,
     window_end: String,
 ) -> Result<ImportSummary, String> {
-    let report = calendar_import::parse_ics(&content, &window_start, &window_end, &timezone)?;
-    let mut calendar = state.calendar.lock().map_err(|_| "日历数据库暂时不可用".to_string())?;
-    calendar.import(&source, report, Utc::now())
+    builtin_plugins::with_calendar(&state.builtin_plugins, &state.calendar, |calendar| {
+        let report = calendar_import::parse_ics(&content, &window_start, &window_end, &timezone)?;
+        calendar.import(&source, report, Utc::now())
+    })?.ok_or_else(|| "日历插件已停用".to_string())
 }
 
 #[tauri::command]
@@ -74,15 +116,12 @@ fn reminder_attempts(state: State<'_, AppState>) -> Result<Vec<reminder_service:
 
 fn check_schedules(app: &AppHandle) {
     let state = app.state::<AppState>();
-    match state.calendar.lock() {
-        Ok(mut calendar) => match calendar.create_due(Utc::now()) {
-            Ok(count) if count > 0 => {
-                if let Err(error) = app.emit("tasks-changed", ()) { eprintln!("通知任务界面刷新失败：{error}"); }
-            }
-            Err(error) => eprintln!("日历准备任务处理失败：{error}"),
-            _ => {}
-        },
-        Err(_) => eprintln!("日历数据库暂时不可用"),
+    match builtin_plugins::with_calendar(&state.builtin_plugins, &state.calendar, |calendar| calendar.create_due(Utc::now())) {
+        Ok(Some(count)) if count > 0 => {
+            if let Err(error) = app.emit("tasks-changed", ()) { eprintln!("通知任务界面刷新失败：{error}"); }
+        }
+        Err(error) => eprintln!("日历准备任务处理失败：{error}"),
+        _ => {}
     };
     let rules = match state.evolution.lock() {
         Ok(mut evolution) => {
@@ -132,15 +171,21 @@ fn main() {
             fs::create_dir_all(&directory)?;
             let database = directory.join("tasks.sqlite3");
             let store = Store::open(&database)?;
-            let mut calendar = CalendarStore::open(&database).map_err(std::io::Error::other)?;
-            calendar.create_due(Utc::now()).map_err(std::io::Error::other)?;
+            let builtin_plugins = Mutex::new(BuiltinPlugins::open(&database).map_err(std::io::Error::other)?);
+            let calendar = Mutex::new(CalendarStore::open(&database).map_err(std::io::Error::other)?);
+            builtin_plugins::with_calendar(&builtin_plugins, &calendar, |calendar| calendar.create_due(Utc::now()))
+                .map_err(std::io::Error::other)?;
             let mut evolution = evolution_store::Store::open(&database)?;
             evolution.process_events()?;
             let reminders = reminder_service::Store::open(&database).map_err(std::io::Error::other)?;
+            let chat = evolution_store::chat::ChatStore::open(&database).map_err(std::io::Error::other)?;
             app.manage(AppState {
                 store: Mutex::new(store),
-                calendar: Mutex::new(calendar),
+                builtin_plugins,
+                calendar,
                 evolution: Mutex::new(evolution),
+                chat: Mutex::new(chat),
+                agent_busy: AtomicBool::new(false),
                 reminders: Mutex::new(reminders),
                 directory,
             });
@@ -156,10 +201,16 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             list_tasks,
+            list_task_lists,
+            create_task_list,
+            rename_task_list,
+            delete_task_list,
             create_task,
             update_task,
             set_task_completed,
             delete_task,
+            list_builtin_plugins,
+            set_builtin_plugin_enabled,
             import_calendar,
             reminder_attempts,
             evolution_commands::get_evolution,
@@ -168,10 +219,15 @@ fn main() {
             evolution_commands::load_model_settings,
             evolution_commands::save_model_settings,
             evolution_commands::clear_model_key,
-            evolution_commands::propose_evolution,
+            agent_commands::get_agent_chat,
+            agent_commands::send_agent_message,
+            agent_commands::resolve_agent_tool,
+            agent_commands::retry_agent_chat,
+            agent_commands::clear_agent_chat,
             evolution_commands::activate_draft,
             evolution_commands::rollback_version,
-            evolution_commands::display_tasks
+            evolution_commands::display_tasks,
+            evolution_commands::create_plugin_task
         ])
         .run(tauri::generate_context!())
         .expect("无法启动自进化待办");
